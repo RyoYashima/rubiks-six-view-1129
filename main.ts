@@ -4,7 +4,7 @@ import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 
 const IN = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUT = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-const TOTAL = 1.6e8; // search nodes for the whole set
+const TOTAL = 1e8; // search nodes for the whole set
 
 // ---- facelet geometry: each face's outward normal, right and down vectors as seen from outside
 const NRM = [[0, 1, 0], [1, 0, 0], [0, 0, 1], [0, -1, 0], [-1, 0, 0], [0, 0, -1]];
