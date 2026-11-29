@@ -4,7 +4,7 @@ import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 
 const IN = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUT = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-const TOTAL = 1.5e8; // search nodes for the whole set
+const TOTAL = 1.6e8; // search nodes for the whole set
 
 // ---- facelet geometry: each face's outward normal, right and down vectors as seen from outside
 const NRM = [[0, 1, 0], [1, 0, 0], [0, 0, 1], [0, -1, 0], [-1, 0, 0], [0, 0, -1]];
@@ -123,36 +123,93 @@ function pruneTable(na, nb, A, B, moves) {
 const TS = pruneTable(2187, 495, TW, CM, ALL), FS = pruneTable(2048, 495, FL, CM, ALL), TF = pruneTable(2187, 2048, TW, FL, ALL);
 const CS = pruneTable(40320, 24, CP, SL, P2), ES = pruneTable(40320, 24, EP, SL, P2);
 
+// exact phase-1 distance for every (twist, flip, slice) state within NEAR moves of the subgroup, in a hash table
+const NEAR = 6, HB = 22, HN = 1 << HB, EMPTY = 0xffffffff, HK = new Uint32Array(HN).fill(EMPTY), HD = new Uint8Array(HN);
+function put(k, d) {
+  let i = Math.imul(k, 0x9e3779b1) >>> (32 - HB);
+  for (; HK[i] !== EMPTY; i = (i + 1) & (HN - 1)) if (HK[i] === k) return false;
+  HK[i] = k; HD[i] = d;
+  return true;
+}
+function near(k) {
+  for (let i = Math.imul(k, 0x9e3779b1) >>> (32 - HB); ; i = (i + 1) & (HN - 1)) {
+    const v = HK[i];
+    if (v === k) return HD[i];
+    if (v === EMPTY) return NEAR + 1;
+  }
+}
+// bit filters, one hash each: BF holds every state within NEAR + 1 moves, B8 every state within NEAR + 2.
+// A false hit only weakens pruning; no state within reach is ever left out.
+const BF = new Int32Array(1 << 23), B8 = new Int32Array(1 << 24);
+const bf = (k) => Math.imul(k ^ (k >>> 13), 0x85ebca6b) >>> 4, b8 = (k) => Math.imul(k ^ (k >>> 16), 0x2c1b3c6d) >>> 3;
+const bhas = (k) => { const h = bf(k); return (BF[h >>> 5] & (1 << (h & 31))) !== 0; };
+const b8has = (k) => { const h = b8(k); return (B8[h >>> 5] & (1 << (h & 31))) !== 0; };
+const bset = (k) => { let h = bf(k); BF[h >>> 5] |= 1 << (h & 31); h = b8(k); B8[h >>> 5] |= 1 << (h & 31); };
+{
+  put(0, 0); bset(0);
+  let fr = [0];
+  for (let d = 1; d <= NEAR + 1; d++) {
+    const nx = [];
+    for (const k of fr) {
+      const cb = k % 495, r = (k - cb) / 495, fl = r % 2048, tw = (r - fl) / 2048;
+      for (let m = 0; m < 18; m++) {
+        const t2 = TW[tw * 18 + m], f2 = FL[fl * 18 + m], c2 = CM[cb * 18 + m], k2 = (t2 * 2048 + f2) * 495 + c2;
+        if (d <= NEAR) { if (put(k2, d)) { nx.push(k2); bset(k2); } continue; }
+        if (near(k2) <= NEAR) continue;
+        bset(k2); // within NEAR + 1; its children are within NEAR + 2 (same-face children are k's own children)
+        const fm = (m / 3) | 0;
+        for (let n = 0; n < 18; n++) {
+          if (((n / 3) | 0) === fm) { n += 2; continue; }
+          const h = b8((TW[t2 * 18 + n] * 2048 + FL[f2 * 18 + n]) * 495 + CM[c2 * 18 + n]);
+          B8[h >>> 5] |= 1 << (h & 31);
+        }
+      }
+    }
+    fr = nx;
+  }
+}
+
 // ---- search
 const path = new Int8Array(40), path2 = new Int8Array(40), tmp = new Int8Array(8);
+// phase-2 coordinates along the current phase-1 path, computed only when a leaf needs them
+const SLd = new Int32Array(40), CPd = new Int32Array(40), UEd = new Int32Array(40), DEd = new Int32Array(40);
+let vA = 0, vB = 0;
 let best = 0, bestMoves = null, nodes = 0, limit = 0, stop = false, d1 = 0, view = 0, orig = null;
 const name = (m) => 'URFDLB'[(m / 3) | 0] + ['', '2', "'"][m % 3];
-function h1(tw, fl, sl) { const c = (sl / 24) | 0; return Math.max(TS[tw * 495 + c], FS[fl * 495 + c], TF[tw * 2048 + fl]); }
-function s1(tw, fl, sl, cp, ue, de, k, lf) {
+function s1(tw, fl, cb, k, lf) {
   const left = d1 - k - 1;
   for (let f = 0; f < 6; f++) {
     if (f === lf || f === lf - 3) continue;
     for (let p = 0; p < 3; p++) {
       const m = f * 3 + p;
-      const tw2 = TW[tw * 18 + m], sl2 = SL[sl * 18 + m], c = (sl2 / 24) | 0;
-      if (TS[tw2 * 495 + c] > left) continue;
+      const tw2 = TW[tw * 18 + m], cb2 = CM[cb * 18 + m];
+      if (TS[tw2 * 495 + cb2] > left) continue;
       const fl2 = FL[fl * 18 + m];
-      if (FS[fl2 * 495 + c] > left || TF[tw2 * 2048 + fl2] > left) continue;
+      if (FS[fl2 * 495 + cb2] > left || TF[tw2 * 2048 + fl2] > left) continue;
+      if (left <= NEAR + 1) {
+        const key = (tw2 * 2048 + fl2) * 495 + cb2;
+        if (left > NEAR ? !bhas(key) : near(key) > left) continue;
+      } else if (left === NEAR + 2 && !b8has((tw2 * 2048 + fl2) * 495 + cb2)) continue;
       if (++nodes > limit && bestMoves) { stop = true; return; }
       path[k] = m;
+      if (vA > k) vA = k;
+      if (vB > k) vB = k;
       if (left === 0) {
         if (p === 1 || f === 0 || f === 3) continue; // a phase-2 move ends no new phase 1
-        leaf(CP[cp * 18 + m], UE[ue * 18 + m], DE[de * 18 + m], sl2, f);
-      } else s1(tw2, fl2, sl2, CP[cp * 18 + m], UE[ue * 18 + m], DE[de * 18 + m], k + 1, f);
+        leaf(f);
+      } else s1(tw2, fl2, cb2, k + 1, f);
       if (stop) return;
     }
   }
 }
-function leaf(cp, ue, de, sp, lf) {
+function leaf(lf) {
+  for (; vA < d1; vA++) { const m = path[vA]; SLd[vA + 1] = SL[SLd[vA] * 18 + m]; CPd[vA + 1] = CP[CPd[vA] * 18 + m]; }
+  const sp = SLd[d1], cp = CPd[d1];
   let h = CS[cp * 24 + sp];
   if (d1 + h >= best) return;
-  tmp.fill(0);
-  for (let e = 0; e < 4; e++) { tmp[(PKU[ue] >> (4 * e)) & 15] = e; tmp[(PKD[de] >> (4 * e)) & 15] = e + 4; }
+  for (; vB < d1; vB++) { const m = path[vB]; UEd[vB + 1] = UE[UEd[vB] * 18 + m]; DEd[vB + 1] = DE[DEd[vB] * 18 + m]; }
+  const pu = PKU[UEd[d1]], pd = PKD[DEd[d1]];
+  for (let e = 0; e < 4; e++) { tmp[(pu >> (4 * e)) & 15] = e; tmp[(pd >> (4 * e)) & 15] = e + 4; }
   let ep = 0;
   for (let i = 0; i < 8; i++) { let c = 0; for (let j = i + 1; j < 8; j++) if (tmp[j] < tmp[i]) c++; ep = ep * (8 - i) + c; }
   h = Math.max(h, ES[ep * 24 + sp]);
@@ -200,11 +257,11 @@ function solve(s, budget) {
   best = 99; bestMoves = null; nodes = 0; limit = budget; stop = false;
   for (d1 = 0; d1 < best && !stop; d1++) {
     for (view = 0; view < 6 && !stop; view++) {
-      const [tw, fl, sl, cp, ue, de] = views[view];
-      const h = h1(tw, fl, sl);
-      if (h > d1) continue;
-      if (d1 === 0) leaf(cp, ue, de, sl, -1);
-      else s1(tw, fl, sl, cp, ue, de, 0, -1);
+      const [tw, fl, sl, cp, ue, de] = views[view], cb = (sl / 24) | 0;
+      if (Math.max(TS[tw * 495 + cb], FS[fl * 495 + cb], TF[tw * 2048 + fl]) > d1) continue;
+      SLd[0] = sl; CPd[0] = cp; UEd[0] = ue; DEd[0] = de; vA = vB = 0;
+      if (d1 === 0) leaf(-1);
+      else s1(tw, fl, cb, 0, -1);
       if (best <= 14) stop = true; // at or under every par: full points
     }
   }
