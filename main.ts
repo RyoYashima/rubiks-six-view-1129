@@ -123,8 +123,10 @@ function pruneTable(na, nb, A, B, moves) {
 const TS = pruneTable(2187, 495, TW, CM, ALL), FS = pruneTable(2048, 495, FL, CM, ALL), TF = pruneTable(2187, 2048, TW, FL, ALL);
 const CS = pruneTable(40320, 24, CP, SL, P2), ES = pruneTable(40320, 24, EP, SL, P2);
 
-// exact phase-1 distance for every (twist, flip, slice) state within NEAR moves of the subgroup, in a hash table
-const NEAR = 6, HB = 22, HN = 1 << HB, EMPTY = 0xffffffff, HK = new Uint32Array(HN).fill(EMPTY), HD = new Uint8Array(HN);
+// Phase-1 distance near the subgroup, kept small enough to stay in cache: exact for states within NEAR moves (hash
+// table), then two bit filters (one hash each) holding every state within NEAR + 1 and NEAR + 2 moves. A false hit
+// only weakens pruning; no state within reach is ever left out.
+const NEAR = 5, HB = 18, HN = 1 << HB, EMPTY = 0xffffffff, HK = new Uint32Array(HN).fill(EMPTY), HD = new Uint8Array(HN);
 function put(k, d) {
   let i = Math.imul(k, 0x9e3779b1) >>> (32 - HB);
   for (; HK[i] !== EMPTY; i = (i + 1) & (HN - 1)) if (HK[i] === k) return false;
@@ -138,15 +140,14 @@ function near(k) {
     if (v === EMPTY) return NEAR + 1;
   }
 }
-// bit filters, one hash each: BF holds every state within NEAR + 1 moves, B8 every state within NEAR + 2.
-// A false hit only weakens pruning; no state within reach is ever left out.
-const BF = new Int32Array(1 << 23), B8 = new Int32Array(1 << 24);
-const bf = (k) => Math.imul(k ^ (k >>> 13), 0x85ebca6b) >>> 4, b8 = (k) => Math.imul(k ^ (k >>> 16), 0x2c1b3c6d) >>> 3;
-const bhas = (k) => { const h = bf(k); return (BF[h >>> 5] & (1 << (h & 31))) !== 0; };
-const b8has = (k) => { const h = b8(k); return (B8[h >>> 5] & (1 << (h & 31))) !== 0; };
-const bset = (k) => { let h = bf(k); BF[h >>> 5] |= 1 << (h & 31); h = b8(k); B8[h >>> 5] |= 1 << (h & 31); };
+const F6 = new Int32Array(1 << 18), F7 = new Int32Array(1 << 20);
+const h6 = (k) => Math.imul(k ^ (k >>> 13), 0x85ebca6b) >>> 9, h7 = (k) => Math.imul(k ^ (k >>> 16), 0x2c1b3c6d) >>> 7;
+const has6 = (k) => { const h = h6(k); return (F6[h >>> 5] & (1 << (h & 31))) !== 0; };
+const has7 = (k) => { const h = h7(k); return (F7[h >>> 5] & (1 << (h & 31))) !== 0; };
+const set6 = (k) => { const h = h6(k); F6[h >>> 5] |= 1 << (h & 31); };
+const set7 = (k) => { const h = h7(k); F7[h >>> 5] |= 1 << (h & 31); };
 {
-  put(0, 0); bset(0);
+  put(0, 0); set6(0); set7(0);
   let fr = [0];
   for (let d = 1; d <= NEAR + 1; d++) {
     const nx = [];
@@ -154,14 +155,13 @@ const bset = (k) => { let h = bf(k); BF[h >>> 5] |= 1 << (h & 31); h = b8(k); B8
       const cb = k % 495, r = (k - cb) / 495, fl = r % 2048, tw = (r - fl) / 2048;
       for (let m = 0; m < 18; m++) {
         const t2 = TW[tw * 18 + m], f2 = FL[fl * 18 + m], c2 = CM[cb * 18 + m], k2 = (t2 * 2048 + f2) * 495 + c2;
-        if (d <= NEAR) { if (put(k2, d)) { nx.push(k2); bset(k2); } continue; }
+        if (d <= NEAR) { if (put(k2, d)) { nx.push(k2); set6(k2); set7(k2); } continue; }
         if (near(k2) <= NEAR) continue;
-        bset(k2); // within NEAR + 1; its children are within NEAR + 2 (same-face children are k's own children)
+        set6(k2); set7(k2); // within NEAR + 1; its children are within NEAR + 2 (same-face children are k's own)
         const fm = (m / 3) | 0;
         for (let n = 0; n < 18; n++) {
           if (((n / 3) | 0) === fm) { n += 2; continue; }
-          const h = b8((TW[t2 * 18 + n] * 2048 + FL[f2 * 18 + n]) * 495 + CM[c2 * 18 + n]);
-          B8[h >>> 5] |= 1 << (h & 31);
+          set7((TW[t2 * 18 + n] * 2048 + FL[f2 * 18 + n]) * 495 + CM[c2 * 18 + n]);
         }
       }
     }
@@ -186,10 +186,10 @@ function s1(tw, fl, cb, k, lf) {
       if (TS[tw2 * 495 + cb2] > left) continue;
       const fl2 = FL[fl * 18 + m];
       if (FS[fl2 * 495 + cb2] > left || TF[tw2 * 2048 + fl2] > left) continue;
-      if (left <= NEAR + 1) {
+      if (left <= NEAR + 2) {
         const key = (tw2 * 2048 + fl2) * 495 + cb2;
-        if (left > NEAR ? !bhas(key) : near(key) > left) continue;
-      } else if (left === NEAR + 2 && !b8has((tw2 * 2048 + fl2) * 495 + cb2)) continue;
+        if (left <= NEAR ? near(key) > left : left === NEAR + 1 ? !has6(key) : !has7(key)) continue;
+      }
       if (++nodes > limit && bestMoves) { stop = true; return; }
       path[k] = m;
       if (vA > k) vA = k;
